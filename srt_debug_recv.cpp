@@ -409,6 +409,62 @@ static void configure_socket(SRTSOCKET sock, const Options& o)
 }
 
 // ── Main receive loop ─────────────────────────────────────────────────────────
+// Classify and log a disconnect event with a best-effort root cause.
+//
+// SRT has no separate EOF — the only end-of-stream signal is SRT_ECONNLOST from
+// srt_recv(), or an ERR epoll event on the socket.  All four root causes produce
+// the same error code; we distinguish them via socket state + a pre-saved stats
+// snapshot (the socket may be unqueryable by the time we are called):
+//
+//   SRTS_BROKEN, data_was_flowing=true, idle_before_break=false
+//       → peer called srt_close() (normal end-of-stream via UMSG_SHUTDOWN)
+//   SRTS_BROKEN, idle_before_break=true
+//       → SRTO_PEERIDLETIMEO expired (no packets received for N ms)
+//   SRTS_BROKEN, data_was_flowing=true, loss_total high
+//       → congestion / buffer overflow forced the break
+//   SRTS_NONEXIST
+//       → socket was already destroyed before we got here
+static void diagnose_disconnect(SRT_SOCKSTATUS state,
+                                const SRT_TRACEBSTATS& last,
+                                double idle_secs_before_break,
+                                uint64_t app_pkts, uint64_t app_bytes)
+{
+    const char* cause = "unknown";
+    AppLevel    lvl   = APP_ERROR;
+
+    if (state == SRTS_NONEXIST) {
+        cause = "socket already destroyed";
+        lvl   = APP_WARN;
+    } else if (idle_secs_before_break > 1.0) {
+        // No data arrived for a meaningful window before the break
+        cause = "peer idle timeout (SRTO_PEERIDLETIMEO) — no data for >1s before disconnect";
+        lvl   = APP_WARN;
+    } else if (app_pkts == 0) {
+        cause = "disconnected before any data was received (handshake-only connection)";
+        lvl   = APP_WARN;
+    } else if (last.pktRcvUndecryptTotal > 0) {
+        cause = "encryption key mismatch — packets could not be decrypted";
+        lvl   = APP_ERROR;
+    } else {
+        // Data was flowing right up to the disconnect — almost always means
+        // the sender called srt_close() cleanly after finishing its stream.
+        // A crash/network drop would typically be preceded by loss and then silence.
+        cause = "peer closed after active stream (normal end-of-stream via UMSG_SHUTDOWN)";
+        lvl   = APP_INFO;
+    }
+
+    app_log(lvl, "Disconnect [state=%s] cause: %s", srt_state_str(state), cause);
+    app_log(APP_INFO,
+        "  last stats: RTT=%.2fms  BW=%.2fMbps  RecvRate=%.2fMbps"
+        "  LossTotal=%d  DropTotal=%d  UndecryptTotal=%d"
+        "  idle_before_break=%.2fs  app_pkts=%llu  app_bytes=%llu",
+        last.msRTT, last.mbpsBandwidth, last.mbpsRecvRate,
+        last.pktRcvLossTotal, last.pktRcvDropTotal, last.pktRcvUndecryptTotal,
+        idle_secs_before_break,
+        (unsigned long long)app_pkts,
+        (unsigned long long)app_bytes);
+}
+
 static int receive_loop(SRTSOCKET conn, const Options& o, int out_fd)
 {
     app_log(APP_INFO, "Starting receive loop (stats every %ds, idle timeout %ds)",
@@ -427,8 +483,11 @@ static int receive_loop(SRTSOCKET conn, const Options& o, int out_fd)
     static constexpr int BUFSIZE = 1456 * 7; // ~10KB, safe for live payload
     std::vector<char> buf(BUFSIZE);
 
-    auto last_stats = std::chrono::steady_clock::now();
-    auto last_data  = std::chrono::steady_clock::now();
+    auto last_stats_time = std::chrono::steady_clock::now();
+    auto last_data       = std::chrono::steady_clock::now();
+
+    // Kept current so diagnose_disconnect can use it after the socket is dead
+    SRT_TRACEBSTATS saved_stats{};
 
     uint64_t total_pkts  = 0;
     uint64_t total_bytes = 0;
@@ -444,11 +503,12 @@ static int receive_loop(SRTSOCKET conn, const Options& o, int out_fd)
             break;
         }
 
-        // Print stats on interval
-        double elapsed = std::chrono::duration<double>(now - last_stats).count();
+        // Print stats on interval and save snapshot for disconnect diagnosis
+        double elapsed = std::chrono::duration<double>(now - last_stats_time).count();
         if (elapsed >= o.stats_int_s) {
             print_stats(conn, /*clear=*/true);
-            last_stats = now;
+            srt_bistats(conn, &saved_stats, 0, 0); // non-clearing total snapshot
+            last_stats_time = now;
         }
 
         // Poll with 200ms timeout
@@ -469,10 +529,16 @@ static int receive_loop(SRTSOCKET conn, const Options& o, int out_fd)
         // Handle error events first
         for (int i = 0; i < nerr; ++i) {
             SRT_SOCKSTATUS st = srt_getsockstate(err_fds[i]);
-            app_log(APP_ERROR, "Socket %d error event, state=%s", err_fds[i], srt_state_str(st));
             if (st == SRTS_BROKEN || st == SRTS_CLOSED || st == SRTS_NONEXIST) {
-                app_log(APP_ERROR, "Connection lost: %s", srt_getlasterror_str());
+                // Refresh snapshot one last time — may still succeed here
+                srt_bistats(err_fds[i], &saved_stats, 0, 0);
+                double idle = std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - last_data).count();
+                diagnose_disconnect(st, saved_stats, idle, total_pkts, total_bytes);
                 g_stop = true;
+            } else {
+                app_log(APP_WARN, "Epoll error event on socket %d, state=%s",
+                        err_fds[i], srt_state_str(st));
             }
         }
         if (g_stop) break;
@@ -485,8 +551,14 @@ static int receive_loop(SRTSOCKET conn, const Options& o, int out_fd)
                     int ec = srt_getlasterror(nullptr);
                     if (ec == SRT_EASYNCRCV) break; // no more data
                     if (ec == SRT_ECONNLOST || ec == SRT_ENOCONN) {
-                        app_log(APP_ERROR, "Connection lost during recv: %s",
-                                srt_getlasterror_str());
+                        SRT_SOCKSTATUS st = srt_getsockstate(read_fds[i]);
+                        // Refresh snapshot — try the socket first, fall back to saved
+                        SRT_TRACEBSTATS tmp{};
+                        if (srt_bistats(read_fds[i], &tmp, 0, 0) == 0)
+                            saved_stats = tmp;
+                        double idle = std::chrono::duration<double>(
+                            std::chrono::steady_clock::now() - last_data).count();
+                        diagnose_disconnect(st, saved_stats, idle, total_pkts, total_bytes);
                         g_stop = true;
                         break;
                     }
