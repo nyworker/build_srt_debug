@@ -578,8 +578,11 @@ static int receive_loop(SRTSOCKET conn, const Options& o, int out_fd)
 
                 if (out_fd >= 0) {
                     ssize_t w = write(out_fd, buf.data(), n);
-                    if (w < 0)
+                    if (w < 0) {
                         app_log(APP_WARN, "write to output failed: %s", strerror(errno));
+                        g_stop = true;
+                        break;
+                    }
                 }
             }
         }
